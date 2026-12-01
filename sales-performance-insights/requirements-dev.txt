@@ -1,0 +1,6 @@
+-r requirements.txt
+# Tests and notebook execution
+pytest>=8.0
+nbformat>=5.9
+nbclient>=0.10
+ipykernel>=6.29

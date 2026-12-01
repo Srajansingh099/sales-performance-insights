@@ -1,0 +1,2 @@
+row_count,total_sales,total_profit,total_orders,total_customers,units_sold,profit_margin_pct,avg_order_value,avg_order_profit,period_start,period_end,loss_making_orders,loss_making_order_pct
+9994,2297200.8603,286397.0216999999,5009,793,37873,12.467217240315604,458.6146656618087,57.17648666400478,2014-01-03,2017-12-30,1022,20.403274106608105

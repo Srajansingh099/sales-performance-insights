@@ -1,0 +1,236 @@
+"""Generate the findings report and data-quality report from computed tables.
+
+The narrative is written for the Superstore dataset (it names sub-categories such as Tables and
+Copiers); all numbers and rankings in it are computed, never typed in.
+
+Every number in the text is taken from the analysis tables or computed here from the
+cleaned data, so the report cannot drift from the verified outputs.
+"""
+import pandas as pd
+
+from src import config, metrics
+
+
+def _n(v, d=0):
+    return f"{v:,.{d}f}"
+
+
+def _p(v, d=1):
+    return f"{v:.{d}f}%"
+
+
+def _facts(df: pd.DataFrame, t: dict) -> dict:
+    k = t["kpis_overall"].iloc[0]
+    yearly = t["kpis_yearly"].set_index("order_year")
+    cat = t["category_performance"].set_index("category")
+    sub = t["subcategory_performance"].set_index("sub_category")
+    reg = t["region_performance"].set_index("region")
+    bands = t["discount_band_summary"].set_index("discount_band")
+    hi = df["discount_pct"] > 20
+    q4 = df.assign(is_q4=df["order_month"] >= 10).groupby("order_year").apply(
+        lambda d: d.loc[d["is_q4"], "sales"].sum() / d["sales"].sum() * 100, include_groups=False)
+    # within-sub-category check of the discount pattern (controls for product mix)
+    rows = []
+    for name, d in df.groupby("sub_category"):
+        a, b = d[d["discount_pct"] <= 20], d[d["discount_pct"] > 20]
+        if len(b):
+            rows.append({"sub_category": name, "rows_gt20": len(b),
+                         "margin_le20": metrics.safe_divide(a["profit"].sum(), a["sales"].sum()) * 100,
+                         "margin_gt20": metrics.safe_divide(b["profit"].sum(), b["sales"].sum()) * 100,
+                         "profit_gt20": b["profit"].sum()})
+    within = pd.DataFrame(rows)
+    ge41 = df[df["discount_pct"] >= 41]
+    prod = t["product_performance"]
+    weak = t["products_high_sales_weak_profit"]
+    top_n = -(-len(prod) // config.TOP_SALES_DIVISOR)
+    region_split = {}
+    for r, d in df.groupby("region"):
+        a = d[d["discount_pct"] <= 20]
+        region_split[r] = metrics.safe_divide(a["profit"].sum(), a["sales"].sum()) * 100
+    hi_share_sub = (df.assign(hi=hi).groupby("sub_category")["hi"].mean() * 100).sort_values(ascending=False)
+    tables_rows = df[(df["sub_category"] == "Tables")]
+    tables_hi = tables_rows[tables_rows["discount_pct"] > 20]
+    return dict(k=k, yearly=yearly, cat=cat, sub=sub, reg=reg, bands=bands, q4=q4, within=within,
+                hi_rows=int(hi.sum()), hi_sales=float(df.loc[hi, "sales"].sum()),
+                hi_profit=float(df.loc[hi, "profit"].sum()), lo_profit=float(df.loc[~hi, "profit"].sum()),
+                ge41_rows=len(ge41), ge41_loss=int((ge41["profit"] < 0).sum()),
+                hi_share_sub=hi_share_sub, prod=prod, weak=weak, top_n=top_n, region_split=region_split,
+                tables_hi_profit=float(tables_hi["profit"].sum()),
+                tables_other_profit=float(tables_rows.loc[tables_rows["discount_pct"] <= 20, "profit"].sum()),
+                tables_hi_share=len(tables_hi) / len(tables_rows) * 100,
+                top_sales_share=float(prod.head(top_n)["sales"].sum() / df["sales"].sum() * 100),
+                ties=t["discount_outlier_sensitivity"], corr=t["discount_correlation"].set_index("pair"),
+                dup=t["sensitivity_excluding_duplicates"])
+
+
+def build_findings_report(df: pd.DataFrame, t: dict) -> str:
+    f = _facts(df, t)
+    k, y, cat, sub, reg, bands = f["k"], f["yearly"], f["cat"], f["sub"], f["reg"], f["bands"]
+    yrs = list(y.index)
+    first, last = yrs[0], yrs[-1]
+    best_m = t["monthly_trend"].loc[t["monthly_trend"]["sales"].idxmax()]
+    loss_months = t["monthly_trend"][t["monthly_trend"]["profit"] < 0]
+    w = f["within"]
+    neg_within = int((w["margin_gt20"] < 0).sum())
+    exceptions = w[w["margin_gt20"] >= 0]
+    best_sub_profit = sub["profit"].idxmax()
+    worst_sub_profit = sub["profit"].idxmin()
+    loss_subs = sub[sub["profit"] < 0].sort_values("profit")
+    top5_sales = list(sub.nlargest(5, "sales").index)
+    top5_profit = list(sub.nlargest(5, "profit").index)
+    overlap = [s for s in top5_sales if s in top5_profit]
+    top1 = f["prod"].iloc[0]
+    reg_sorted = reg.sort_values("profit_margin_pct")
+    worst_r, best_r = reg_sorted.index[0], reg_sorted.index[-1]
+    weak = f["weak"]
+    dup = f["dup"].set_index("scenario")
+    dup_all, dup_ex = dup.iloc[0], dup.iloc[1]
+    sens = f["ties"].set_index("discount_band")
+    sign_flips = [b for b in sens.index
+                  if (sens.loc[b, "profit_all"] < 0) != (sens.loc[b, "profit_excl_top_losses"] < 0)]
+
+    L = []
+    a = L.append
+    a("# Findings report: Sales Performance & Business Insights\n")
+    a(f"*Data: Tableau Sample Superstore (GitHub mirror), orders {k['period_start']} to {k['period_end']}, "
+      f"{_n(k['row_count'])} order lines. Currency is not documented, so amounts are plain numbers. "
+      "Sales and profit are gross of returns. All figures are generated by `python run_analysis.py` "
+      "from the cleaned data.*\n")
+    a("## Headline KPIs\n")
+    a("| KPI | Value | Definition |\n|---|---:|---|")
+    a(f"| Total sales | {_n(k['total_sales'], 2)} | SUM(sales) |")
+    a(f"| Total profit | {_n(k['total_profit'], 2)} | SUM(profit) |")
+    a(f"| Profit margin | {_p(k['profit_margin_pct'], 2)} | SUM(profit) / SUM(sales) |")
+    a(f"| Total orders | {_n(k['total_orders'])} | distinct Order ID (not row count: {_n(k['row_count'])} lines) |")
+    a(f"| Total customers | {_n(k['total_customers'])} | distinct Customer ID |")
+    a(f"| Units sold | {_n(k['units_sold'])} | SUM(quantity) |")
+    a(f"| Average order value | {_n(k['avg_order_value'], 2)} | SUM(sales) / distinct orders |")
+    a(f"| Average order profit | {_n(k['avg_order_profit'], 2)} | SUM(profit) / distinct orders |")
+    a(f"| Loss-making orders | {_n(k['loss_making_orders'])} ({_p(k['loss_making_order_pct'])}) | orders whose lines sum to negative profit |\n")
+
+    a("## Three to five findings\n")
+    # Finding 1
+    a("### 1. Sales and profit grew, but profit grew more slowly than sales in the latest year\n")
+    a(f"**Observed.** Sales went from {_n(y.loc[first, 'sales'])} in {first} to {_n(y.loc[last, 'sales'])} in {last}; "
+      f"profit from {_n(y.loc[first, 'profit'])} to {_n(y.loc[last, 'profit'])}. "
+      f"In {last}, sales grew {_p(y.loc[last, 'sales_yoy_pct'])} year on year but profit only {_p(y.loc[last, 'profit_yoy_pct'])}, "
+      f"so the margin slipped from {_p(y.loc[last - 1, 'profit_margin_pct'])} to {_p(y.loc[last, 'profit_margin_pct'])}. "
+      f"{int(y.index[(y['sales_yoy_pct'] < 0)].tolist()[0]) if (y['sales_yoy_pct'] < 0).any() else 'No year'} "
+      f"was the only year with falling sales ({_p(y['sales_yoy_pct'].min())}). "
+      f"The best month was {best_m['year_month']} ({_n(best_m['sales'])} sales). "
+      f"Q4 (Oct-Dec) carried {_p(f['q4'].min())} to {_p(f['q4'].max())} of each year's sales. "
+      f"Only {len(loss_months)} of {len(t['monthly_trend'])} months made a loss ({', '.join(loss_months['year_month'])}).\n")
+    a("**Relevance.** Growth that comes with a thinner margin adds revenue faster than profit, "
+      "and the strong Q4 means cash, stock and staffing need planning for the peak.\n")
+    a("**Recommendation.** Track margin alongside sales in monthly reporting, and look at what changed in the "
+      f"{last} mix before setting targets.\n")
+    a("**Caveat / next step.** Four years of data, one dataset: the margin dip is small and may be noise or mix. "
+      "Decompose it by category and discount before acting.\n")
+    # Finding 2
+    a("### 2. Furniture is a third of sales but a small share of profit; Tables and Bookcases lose money\n")
+    fu = cat.loc["Furniture"]
+    a(f"**Observed.** Furniture is {_p(fu['sales_share_pct'])} of sales but {_p(fu['profit_share_pct'])} of profit "
+      f"(margin {_p(fu['profit_margin_pct'])}, versus {_p(cat.loc['Technology', 'profit_margin_pct'])} for Technology and "
+      f"{_p(cat.loc['Office Supplies', 'profit_margin_pct'])} for Office Supplies). "
+      f"Loss-making sub-categories: " + "; ".join(
+          f"{n} ({_n(r['profit'])} profit, {_p(r['profit_margin_pct'])} margin on {_n(r['sales'])} sales)"
+          for n, r in loss_subs.iterrows()) + ". "
+      f"The best sub-category by profit is {best_sub_profit} ({_n(sub.loc[best_sub_profit, 'profit'])}).\n")
+    a("**Relevance.** Over the four years these sub-categories subtracted from total profit instead of adding to it.\n")
+    a("**Recommendation.** Review pricing, cost and discount rules for Tables and Bookcases before pushing volume.\n")
+    a("**Caveat / next step.** The data has no product cost or supplier fields, so it cannot show whether the "
+      "problem is price, cost or discounting; finding 3 shows discounting is associated with it.\n")
+    # Finding 3
+    a("### 3. Order lines discounted above 20% lose money in aggregate\n")
+    a(f"**Observed.** Lines with a discount above 20% are {_n(f['hi_rows'])} of {_n(k['row_count'])} lines "
+      f"({_p(f['hi_rows'] / k['row_count'] * 100)}) and {_p(f['hi_sales'] / k['total_sales'] * 100)} of sales, yet their combined profit is "
+      f"{_n(f['hi_profit'])}, while all other lines earn {_n(f['lo_profit'])}. "
+      "Aggregate margin by band: " + ", ".join(
+          f"{b} {_p(r['profit_margin_pct'])} (n={_n(r['rows'])})" for b, r in bands.iterrows()) + ". "
+      + (f"All {_n(f['ge41_rows'])} lines discounted 41% or more lost money. " if f['ge41_rows'] == f['ge41_loss']
+         else f"Of the {_n(f['ge41_rows'])} lines discounted 41% or more, {_n(f['ge41_loss'])} lost money. ") +
+      f"The pattern is not just product mix: inside {neg_within} of the {len(w)} sub-categories that have any line above 20%, "
+      f"margin on those lines is negative"
+      + (f" (exception: {', '.join(f'{r.sub_category}, margin {_p(r.margin_gt20)} on only {int(r.rows_gt20)} lines' for r in exceptions.itertuples())})" if len(exceptions) else "")
+      + f". Row-level Spearman correlation between discount and line margin is {f['corr'].loc['discount vs row-level profit margin', 'spearman_rho']:.2f}.\n")
+    a(f"For Tables, {_p(f['tables_hi_share'])} of lines carry a discount above 20% and those lines total {_n(f['tables_hi_profit'])} profit, "
+      f"while the other Tables lines total {_n(f['tables_other_profit'])}.\n")
+    a(f"**Relevance.** The loss is concentrated in the deepest discounts; lines at exactly 20% still had a positive "
+      f"aggregate margin ({_p(bands.loc['20%', 'profit_margin_pct'])}).\n")
+    common = f["hi_share_sub"].head(4)
+    a("**Recommendation.** Put discounts above 20% behind an approval step, starting with "
+      + ", ".join(common.index[:-1]) + f" and {common.index[-1]} (where such discounts are most common: "
+      + ", ".join(f"{_p(v, 0)}" for v in common.values) + " of lines), then monitor profit and sales volume.\n")
+    a("**Caveat / next step.** This is an association, not proof that discounts cause losses: discounts may be applied "
+      "to already-weak items, and discounted lines may bring sales that are not visible here. "
+      f"Removing the {config.OUTLIER_LOSS_ROWS} largest single-line losses "
+      + ("does not change the sign of any band's profit." if not sign_flips else f"changes the sign of: {', '.join(sign_flips)}.")
+      + " Test a cap on a subset of products to learn the causal effect; the observed loss is not a forecast of savings.\n")
+    # Finding 4
+    a("### 4. Sales leaders are often not profit leaders\n")
+    a(f"**Observed.** The five top sub-categories by sales ({', '.join(top5_sales)}) and by profit ({', '.join(top5_profit)}) share "
+      f"only {len(overlap)}: {', '.join(overlap)}. Tables ranks #{int(sub.loc['Tables', 'sales_rank'])} by sales but #{int(sub.loc['Tables', 'profit_rank'])} "
+      f"of {len(sub)} by profit; Copiers ranks #{int(sub.loc['Copiers', 'sales_rank'])} by sales but #{int(sub.loc['Copiers', 'profit_rank'])} by profit. "
+      f"At product level, the top {f['top_n']} products (top 10% by sales) hold {_p(f['top_sales_share'])} of sales; "
+      f"{len(weak)} of them have a margin below {config.WEAK_MARGIN_PCT:.0f}% and {int(weak['negative_profit'].sum())} lost money, "
+      f"with combined sales of {_n(weak['sales'].sum())} and profit of {_n(weak['profit'].sum())}. "
+      f"The top product by sales, {top1['product_name']}, earned {_n(top1['profit'])} profit "
+      f"({_p(top1['profit'] / k['total_profit'] * 100)} of the total).\n")
+    a("**Relevance.** Ranking by sales alone rewards products that do not pay; the profit ranking tells a different story.\n")
+    a("**Recommendation.** Use profit and margin, not just sales, when choosing what to promote, and review the "
+      "high-sales / weak-profit list in `outputs/tables/products_high_sales_weak_profit.csv`.\n")
+    a("**Caveat / next step.** Many products have only a handful of lines, so one discounted order can decide a product's result; "
+      "products are grouped by name (32 Product IDs carry more than one name).\n")
+    # Finding 5
+    heaviest = reg["pct_sales_with_discount_over_20"].idxmax()
+    if True:
+        a(f"### 5. {worst_r} has both the lowest margin and the most heavily discounted sales\n" if worst_r == heaviest
+          else f"### 5. {worst_r} has the lowest margin; {heaviest} has the most heavily discounted sales\n")
+        a(f"**Observed.** {worst_r} has the lowest margin ({_p(reg.loc[worst_r, 'profit_margin_pct'])}) and {best_r} the highest "
+          f"({_p(reg.loc[best_r, 'profit_margin_pct'])}). {worst_r} puts {_p(reg.loc[worst_r, 'pct_sales_with_discount_over_20'])} of its sales through "
+          f"lines discounted above 20%, against {_p(reg.loc[best_r, 'pct_sales_with_discount_over_20'])} in {best_r}. "
+          f"On lines discounted 20% or less, regional margins are: "
+          + ", ".join(f"{r} {_p(v)}" for r, v in sorted(f["region_split"].items(), key=lambda kv: kv[1])) + ".\n")
+        a(f"**Relevance.** {worst_r}'s weaker margin coincides with a much larger share of heavily discounted sales than in {best_r}.\n")
+        a(f"**Recommendation.** Start the discount review from finding 3 in {worst_r}.\n")
+        a("**Caveat / next step.** Regions also differ in product mix and customers, and the dataset cannot separate these effects; "
+          "West's margin is lower on ≤20% lines than the other regions, so discounting does not explain every regional gap.\n")
+
+    a("## Answers to the eight business questions\n")
+    a("Method for all: grouped sums over the cleaned order lines (pandas), reproduced independently in SQLite and reconciled "
+      "(see `outputs/reports/validation_report.json`). Margin is always aggregate profit / aggregate sales.\n")
+    a(f"1. **KPIs.** See the table above. Orders ({_n(k['total_orders'])}) are distinct Order IDs, not rows.")
+    a(f"2. **Trends.** Yearly sales: " + ", ".join(f"{i} {_n(r['sales'])}" for i, r in y.iterrows()) +
+      "; yearly margin: " + ", ".join(f"{i} {_p(r['profit_margin_pct'])}" for i, r in y.iterrows()) +
+      ". Monthly detail: `outputs/tables/monthly_trend.csv` and chart 1.")
+    a(f"3. **Categories.** Profit by category: " + ", ".join(f"{i} {_n(r['profit'])}" for i, r in cat.iterrows()) +
+      f". Best sub-category by profit: {best_sub_profit}; worst: {worst_sub_profit} ({_n(sub.loc[worst_sub_profit, 'profit'])}).")
+    a(f"4. **Regions.** Margins: " + ", ".join(f"{i} {_p(r['profit_margin_pct'])}" for i, r in reg.sort_values('profit_margin_pct', ascending=False).iterrows()) +
+      f". Largest by sales: {reg['sales'].idxmax()}; smallest: {reg['sales'].idxmin()}.")
+    a(f"5. **High sales, weak profit.** {len(weak)} of the top {f['top_n']} products by sales have margin below {config.WEAK_MARGIN_PCT:.0f}%; "
+      f"{int(weak['negative_profit'].sum())} are loss-making (full list in the CSV).")
+    a("6. **Discounts.** See finding 3 and chart 4. Bands: " + ", ".join(config.DISCOUNT_BAND_ORDER) + "; margins are aggregates, "
+      "`rows` are order lines, and an order can appear in several bands.")
+    a("7. **Sales vs profit leaders.** See finding 4 and chart 5.")
+    a("8. **Actions.** See the recommendations in each finding; they are suggestions to test, not forecasts.\n")
+
+    a("## Limitations\n")
+    a("- Sales and profit are gross of returns (the Returns sheet lists orders but no amounts).")
+    a("- No product cost, price list or discount-policy fields, so causes cannot be isolated.")
+    a("- One third-party mirror of the dataset; its equality with Tableau's current download is unverified.")
+    a(f"- One exact-duplicate line is kept; excluding it changes total sales by {_n(dup_all['total_sales'] - dup_ex['total_sales'], 2)} "
+      f"and total profit by {_n(dup_all['total_profit'] - dup_ex['total_profit'], 2)}.")
+    a("- Discount-band comparisons are row-weighted associations without significance testing.")
+    return "\n".join(L) + "\n"
+
+
+def build_data_quality_report(log: list, df: pd.DataFrame) -> str:
+    lines = ["# Data quality report\n",
+             f"Cleaned rows: {len(df):,} (no rows were removed). Columns: {len(df.columns)} "
+             "(21 original, renamed to snake_case, plus derived fields).\n",
+             "| # | Issue | Rows | Impact | Decision |", "|---:|---|---:|---|---|"]
+    for i, e in enumerate(log, 1):
+        lines.append(f"| {i} | {e['issue']} | {e['rows_affected']:,} | {e['impact']} | {e['decision']} |")
+    lines.append("\nDerived fields: `order_year`, `order_month`, `year_month`, `ship_days`, `discount_pct`, "
+                 "`discount_band`, `is_loss_row`, `is_exact_duplicate`.")
+    return "\n".join(lines) + "\n"

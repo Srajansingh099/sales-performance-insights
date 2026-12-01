@@ -1,0 +1,3 @@
+scenario,row_count,total_sales,total_profit,total_orders,total_customers,units_sold,profit_margin_pct,avg_order_value,avg_order_profit,period_start,period_end
+all rows (used in this project),9994,2297200.8603,286397.0216999999,5009,793,37873,12.467217240315604,458.6146656618087,57.17648666400478,2014-01-03,2017-12-30
+excluding flagged exact duplicate rows,9993,2296919.4883000003,286409.0804999999,5009,793,37871,12.469269469779173,458.55849237372735,57.17889409063684,2014-01-03,2017-12-30
